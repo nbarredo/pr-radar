@@ -1,0 +1,21 @@
+{
+  "name": "pr-radar",
+  "description": "PR Radar: a Claude Code mod for your open GitHub PRs.",
+  "owner": {
+    "name": "nbarredo"
+  },
+  "plugins": [
+    {
+      "name": "pr-radar",
+      "source": "./",
+      "description": "Claude Code mod: your open GitHub PRs above the prompt and in a /prs pane, with merge and comment notifications.",
+      "version": "2.1.26",
+      "category": "productivity",
+      "tags": [
+        "github",
+        "pull-requests",
+        "mod"
+      ]
+    }
+  ]
+}

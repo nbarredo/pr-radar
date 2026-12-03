@@ -1,0 +1,4 @@
+{
+  "description": "PR Radar: open GitHub PRs in a band above the prompt and a /prs pane, refreshed every 5 minutes through gh",
+  "modules": ["./register.js"]
+}
