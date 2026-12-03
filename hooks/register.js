@@ -32,12 +32,18 @@ const DEFAULTS = {
   autofix: true, // new review comments on a session's own PR run /AUTOFIX_COMMAND there
   ticketFormat: '', // how tickets are written: a TICKET_PRESETS name or a regex; empty finds none
   ticketUrl: '', // a ticket's link, with {ticket} or {number} in it; empty draws tickets as text
+  autofixCommand: '', // the command autofix runs with the PR's link; empty runs AUTOFIX_COMMAND
+  teamsScript: '', // a script (absolute or ~/) that copies a richer Teams message; empty copies plain text
 }
 const NO_TICKET = 'none'
 // A GitHub organization login: letters, digits and single hyphens, up to 39.
 const ORG_NAME = /^[A-Za-z0-9](?:[A-Za-z0-9]|-(?=[A-Za-z0-9])){0,38}$/
 const GH_CANDIDATES = ['gh', '/opt/homebrew/bin/gh', '/usr/local/bin/gh', '/usr/bin/gh', 'C:\\Program Files\\GitHub CLI\\gh.exe']
 const AUTOFIX_COMMAND = 'pr-radar:autofix' // this plugin's skill, run with the PR's URL
+// A slash command's name as `/prs autofix-command` takes it: a skill or a plugin's `plugin:skill`.
+// What a Teams script says on stderr once it copied: "copied" on a line without "not", "nothing" or "n't".
+const SCRIPT_COPIED = /^(?!.*(?:\bnot\b|\bnothing\b|n't)).*\bcopied\b/im
+const COMMAND_NAME = /^[A-Za-z0-9][\w.-]*(?::[A-Za-z0-9][\w.-]*)?$/
 const CLAIM_SETTLE_MS = 1500 // how long a claim on a batch of comments is left to settle
 const MERGE_FLAGS = { SQUASH: '--squash', MERGE: '--merge', REBASE: '--rebase' }
 const MERGE_LABEL = { SQUASH: 'Squash and merge', MERGE: 'Merge', REBASE: 'Rebase and merge' }
@@ -578,10 +584,11 @@ async function autofix($) {
     const claim = await $.store.get(key)
     if (claim?.session !== me || claim.at !== at) return
     const short = `${p.repo.split('/').pop()}#${p.number}`
-    $.ui.toast(`New review comments on ${short}: running /${AUTOFIX_COMMAND} in this session`)
+    const command = autofixCommand()
+    $.ui.toast(`New review comments on ${short}: running /${command} in this session`)
     // queued until the session is idle; a plugin can't send a slash command as a prompt
-    $.command.run({ command: AUTOFIX_COMMAND, args: p.url })
-      .catch((e) => $.ui.toast(`Couldn't run /${AUTOFIX_COMMAND} for ${short}: ${e?.message || e}`))
+    $.command.run({ command, args: p.url })
+      .catch((e) => $.ui.toast(`Couldn't run /${command} for ${short}: ${e?.message || e}`))
   } catch {
     // no git, no repo, or the store is busy: the next check tries again
   } finally {
@@ -735,7 +742,10 @@ async function markReady($, key) {
 
 // ---------------------------------------------------------------- teams message
 
-// Copies the PR's Teams review request as plain text, the URLs spelled out.
+// Copies the PR's Teams review request. A script set with `/prs teams-script`
+// runs first, as `bash <script> Org/Repo#7 --copy`; it counts as copied when it
+// exits 0 and says "copied" on stderr. Otherwise, or without one, the
+// plain-text message, the URLs spelled out, goes through the app.
 async function copyTeamsMessage($, p, surface) {
   if (copyingTeams.has(p.key)) return // a second press while the first still runs
   copyingTeams.add(p.key)
@@ -748,10 +758,29 @@ async function copyTeamsMessage($, p, surface) {
 
 async function copyTeamsMessageOnce($, p, surface) {
   const short = `${p.repo.split('/').pop()}#${p.number}`
+  const script = await scriptPath($, cfg.teamsScript)
+  if (script && (await $.fs.exists(script))) {
+    $.ui.toast(`Preparing the Teams message for ${short}…`)
+    try {
+      const r = await $.process.run(['bash', script, p.key, '--copy'], { timeoutMs: 60_000, env: { GH_PROMPT_DISABLED: '1', ...(await accountEnv($)) } })
+      if (r.exitCode === 0 && SCRIPT_COPIED.test(r.stderr || '')) {
+        $.ui.toast(`Teams message for ${short} copied. Paste it in Teams.`)
+        return
+      }
+      const said = String(r.stderr || '').trim().split('\n')[0]
+      $.ui.toast(`The Teams script didn't copy (${said || `exit ${r.exitCode}`}). Copying the plain-text message instead.`)
+    } catch (err) {
+      $.ui.toast(`The Teams script didn't run (${err?.message || err}). Copying the plain-text message instead.`)
+    }
+  }
   const copied = await $.ui.copy({ text: teamsMessage(p, fmt, cfg.ticketUrl), surface })
   $.ui.toast(copied.isCopied
     ? `Teams message for ${short} copied. Paste it in Teams.`
     : `Couldn't copy the Teams message (${copied.reason}).`)
+}
+
+function autofixCommand() {
+  return cfg.autofixCommand || AUTOFIX_COMMAND
 }
 
 // ---------------------------------------------------------------- command
@@ -797,8 +826,16 @@ async function runCommand($, args, presentation) {
       if (value !== 'on' && value !== 'off') return { text: 'Usage: /prs autofix on|off' }
       await saveConfig($, { autofix: on })
       return { text: on
-        ? `New review comments on a session's own PR now run /${AUTOFIX_COMMAND} in that session.`
-        : `New review comments no longer start /${AUTOFIX_COMMAND}.` }
+        ? `New review comments on a session's own PR now run /${autofixCommand()} in that session.`
+        : `New review comments no longer start /${autofixCommand()}.` }
+    case 'autofix-command': {
+      const name = args.trim().slice(word.length).trim().replace(/^\//, '')
+      if (!name) return { text: `Autofix runs /${autofixCommand()}. \`/prs autofix-command <command>\` changes it; \`/prs autofix-command default\` goes back to /${AUTOFIX_COMMAND}.` }
+      const reset = name.toLowerCase() === 'default'
+      if (!reset && !COMMAND_NAME.test(name)) return { text: 'Usage: /prs autofix-command <command>|default, a skill or command name such as `my-autofix` or `my-plugin:fix-comments`. It runs with the PR\'s link.' }
+      await saveConfig($, { autofixCommand: reset ? '' : name })
+      return { text: `Autofix now runs /${autofixCommand()} with the PR's link.${cfg.autofix ? '' : ' It\'s off: `/prs autofix on` turns it on.'}` }
+    }
     case 'bots':
       if (value !== 'on' && value !== 'off') return { text: 'Usage: /prs bots on|off' }
       await saveConfig($, { includeBots: on })
@@ -851,8 +888,23 @@ async function runCommand($, args, presentation) {
       await saveConfig($, { ticketUrl: value })
       return { text: `Tickets now link to ${value}.` }
     }
+    case 'teams-script': {
+      const setting = args.trim().slice(word.length).trim() // a path may hold spaces
+      const usage = 'Usage: /prs teams-script <path>|off, an absolute or `~/` path to a script PR Radar runs as `bash <script> Org/Repo#7 --copy` for Copy for Teams, with the GitHub token of the account PR Radar shows in GH_TOKEN. It counts as copied when it exits 0 and says "copied" on stderr; otherwise PR Radar copies its plain-text message.'
+      if (!setting) return { text: cfg.teamsScript ? `Copy for Teams runs ${cfg.teamsScript}. \`/prs teams-script off\` goes back to plain text.` : `Copy for Teams copies plain text. ${usage}` }
+      if (setting.toLowerCase() === 'off') {
+        await saveConfig($, { teamsScript: '' })
+        return { text: 'Copy for Teams copies plain text again.' }
+      }
+      if (setting.startsWith('~/') && !(await $.env.get('HOME'))) return { text: "HOME isn't set here, so `~/` can't be read. Give the script's absolute path." }
+      const path = await scriptPath($, setting)
+      if (!path) return { text: usage }
+      if (!(await $.fs.exists(path))) return { text: `There's no file at ${path}.` }
+      await saveConfig($, { teamsScript: setting })
+      return { text: `Copy for Teams now runs ${setting}, and copies plain text if it doesn't copy.` }
+    }
     default:
-      return { text: 'Usage: /prs [refresh | org <org>|all | tickets <format>|off | ticket-url <link>|off | band on|off | notify on|off | autofix on|off | bots on|off | hide <login> | unhide <login> | debug]' }
+      return { text: 'Usage: /prs [refresh | org <org>|all | tickets <format>|off | ticket-url <link>|off | band on|off | notify on|off | autofix on|off | autofix-command <command>|default | teams-script <path>|off | bots on|off | hide <login> | unhide <login> | debug]' }
   }
 }
 
@@ -867,6 +919,18 @@ async function suggestFullscreen($, isFullscreen) {
   if (!surfaces.includes('terminal') || surfaces.includes('desktop')) return
   fullscreenTipShown = true
   $.ui.toast(FULLSCREEN_TIP, { timeoutMs: 10_000 })
+}
+
+// A `/prs teams-script` path, `~/` read from HOME; null when it can't be resolved.
+async function scriptPath($, setting) {
+  if (!setting) return null
+  if (!setting.startsWith('~/')) return isAbsolute(setting) ? setting : null
+  const home = await $.env.get('HOME')
+  return home ? `${home}${setting.slice(1)}` : null
+}
+
+function isAbsolute(path) {
+  return path.startsWith('/') || /^[A-Za-z]:[\\/]/.test(path)
 }
 
 // A `/prs ticket-url` template: an https address with a host of its own and

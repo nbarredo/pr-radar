@@ -1,6 +1,6 @@
 {
   "name": "pr-radar",
-  "version": "2.1.26",
+  "version": "2.1.27",
   "description": "A Claude Code mod that shows your open GitHub PRs above the prompt and in a /prs pane: checks, reviews, merge button and latest comments, refreshed every 5 minutes from your local gh login, with notifications for new comments and approvals.",
   "author": {
     "name": "nbarredo"

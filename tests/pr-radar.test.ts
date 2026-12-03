@@ -38,12 +38,14 @@ const ADO_LINK = 'https://dev.azure.com/Contoso/_workitems/edit/{number}'
 const SESSIONS_DIR = '/home/me/.config/Claude/claude-code-sessions'
 const SESSIONS_SUB = `${SESSIONS_DIR}/acct/org`
 const APP_CONFIG = '/home/me/.config/Claude/claude_desktop_config.json'
+const TEAMS_SCRIPT = '/home/me/bin/teams.sh' // `/prs teams-script ~/bin/teams.sh`, read from HOME
 type SessionFile = { sessionId: string; cliSessionId?: string; isArchived?: boolean; title: string; prs?: Array<{ url: string; own?: boolean }>; spawnedFrom?: { sessionId: string } }
 
-function harness(on: any, opts: { placed?: boolean; surfaces?: string[]; readyFails?: boolean; noAccountToken?: boolean; branch?: string; remote?: string; otherSessionClaims?: boolean; sessions?: SessionFile[]; groups?: Record<string, string[]>; launchFails?: boolean } = {}) {
+function harness(on: any, opts: { teamsScript?: 'rich' | 'no-clipboard' | 'fails' | 'throws'; placed?: boolean; surfaces?: string[]; readyFails?: boolean; noAccountToken?: boolean; branch?: string; remote?: string; otherSessionClaims?: boolean; sessions?: SessionFile[]; groups?: Record<string, string[]>; launchFails?: boolean } = {}) {
   const sessions = new Map<string, { json: SessionFile; m: number }>((opts.sessions || []).map((j) => [`${j.sessionId}.json`, { json: j, m: 1 }]))
   const reads: string[] = []
   const submits: string[] = []
+  const scriptCalls: string[][] = []
   let branch = opts.branch ?? 'main'
   const store = new Map<string, unknown>([['config', { osNotifications: false, ticketFormat: 'ado' }]])
   const toasts: string[] = []
@@ -71,7 +73,7 @@ function harness(on: any, opts: { placed?: boolean; surfaces?: string[]; readyFa
   on('session.surfaces', () => ({ value: opts.surfaces ?? ['terminal'] }))
   on('tool.register', () => ({ value: undefined }))
   on('env.get', ($: any, e: any) => ({ value: e.name === 'HOME' ? '/home/me' : undefined }))
-  on('fs.exists', ($: any, e: any) => ({ value: (!!opts.sessions && e.path === SESSIONS_DIR) || (!!opts.groups && e.path === APP_CONFIG) }))
+  on('fs.exists', ($: any, e: any) => ({ value: (!!opts.teamsScript && e.path === TEAMS_SCRIPT) || (!!opts.sessions && e.path === SESSIONS_DIR) || (!!opts.groups && e.path === APP_CONFIG) }))
   on('fs.list', ($: any, e: any) => {
     const dir = (name: string) => ({ name, kind: 'dir', size: 0, mtimeMs: 0, isLink: false })
     if (e.path === SESSIONS_DIR) return { value: [dir('acct')] }
@@ -118,6 +120,13 @@ function harness(on: any, opts: { placed?: boolean; surfaces?: string[]; readyFa
         ? { value: { exitCode: 1, stdout: '', stderr: 'no oauth token found for github.com account' } }
         : { value: { exitCode: 0, stdout: 'tok-me\n', stderr: '' } }
     }
+    if (argv[0] === 'bash' && argv[1] === TEAMS_SCRIPT) {
+      scriptCalls.push(argv.slice(2))
+      if (opts.teamsScript === 'throws') throw new Error('timed out')
+      if (opts.teamsScript === 'fails') return { value: { exitCode: 1, stdout: '', stderr: 'gh: not found' } }
+      const stderr = opts.teamsScript === 'rich' ? '(copied rich text to clipboard)\n' : '(no clipboard tool found)\n'
+      return { value: { exitCode: 0, stdout: 'Hey team…', stderr } }
+    }
     ghCalls.push(argv.slice(1))
     if (argv.includes('user')) return { value: { exitCode: 0, stdout: 'me\n', stderr: '' } }
     if (argv.includes('graphql')) {
@@ -148,7 +157,7 @@ function harness(on: any, opts: { placed?: boolean; surfaces?: string[]; readyFa
   }
   const setAccountToken = (has: boolean) => { accountTokenMissing = !has }
   const setSession = (j: SessionFile) => { const prev = sessions.get(`${j.sessionId}.json`); sessions.set(`${j.sessionId}.json`, { json: j, m: (prev?.m || 0) + 1 }) }
-  return { store, toasts, copies, launches, ghCalls, envs, setAccountToken, opens, redraws, clock, hold, submits, reads, setSession,
+  return { store, toasts, copies, scriptCalls, launches, ghCalls, envs, setAccountToken, opens, redraws, clock, hold, submits, reads, setSession,
     setBranch: (b: string) => { branch = b }, setNodes: (n: unknown[]) => { nodes = n }, setRestUpdatedAt: (at: string) => { restUpdatedAt = at } }
 }
 
@@ -626,6 +635,66 @@ test('a ticked ticket whose PRs are all gone stops filtering, and stays in the l
   })
 }
 
+test('Copy for Teams runs the /prs teams-script script when it copies', async ($, on) => {
+  const h = harness(on, { teamsScript: 'rich' })
+  h.store.set('config', { ...(h.store.get('config') as any), teamsScript: '~/bin/teams.sh' })
+  await start($, h.clock)
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  await ui.press({ key: 'teams-Org/Repo#7' })
+  expect(h.scriptCalls).toEqual([['Org/Repo#7', '--copy']])
+  expect(h.envs.get('script')?.GH_TOKEN).toBe('tok-me') // as the account PR Radar shows
+  expect(h.copies).toEqual([])
+  expect(h.toasts).toContain('Teams message for Repo#7 copied. Paste it in Teams.')
+  await ui.unmount()
+})
+
+for (const [teamsScript, when, said] of [
+  ['no-clipboard', "when the script doesn't copy", "The Teams script didn't copy ((no clipboard tool found)). Copying the plain-text message instead."],
+  ['fails', 'when the script fails', "The Teams script didn't copy (gh: not found). Copying the plain-text message instead."],
+  ['throws', "when the script can't run", "The Teams script didn't run ("],
+] as const) {
+  test(`Copy for Teams copies the plain-text message ${when}`, async ($, on) => {
+    const h = harness(on, { teamsScript })
+    h.store.set('config', { ...(h.store.get('config') as any), teamsScript: TEAMS_SCRIPT })
+    await start($, h.clock)
+    const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+    await ui.press({ key: 'teams-Org/Repo#7' })
+    expect(h.scriptCalls.length).toBe(1)
+    expect(h.toasts.some((t) => t.startsWith(said) && t.endsWith('Copying the plain-text message instead.'))).toBe(true)
+    expect(h.copies.at(-1)).toMatch(/^Hey team, I have a PR up for review/)
+    expect(h.toasts).toContain('Teams message for Repo#7 copied. Paste it in Teams.')
+    await ui.unmount()
+  })
+}
+
+test("Copy for Teams copies plain text, without a word, when the script's file is gone", async ($, on) => {
+  const h = harness(on)
+  h.store.set('config', { ...(h.store.get('config') as any), teamsScript: TEAMS_SCRIPT })
+  await start($, h.clock)
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  await ui.press({ key: 'teams-Org/Repo#7' })
+  expect(h.scriptCalls).toEqual([])
+  expect(h.copies.at(-1)).toMatch(/^Hey team/)
+  expect(h.toasts.some((t) => /Teams script/.test(t))).toBe(false)
+  await ui.unmount()
+})
+
+test('/prs teams-script sets, shows and clears the script, and refuses a path it cannot use', async ($, on) => {
+  const h = harness(on, { teamsScript: 'rich' })
+  await start($, h.clock)
+  const run = async (args: string) => (await $.command.run({ command: 'prs', args } as any)).text
+  expect(await run('teams-script')).toMatch(/copies plain text/)
+  expect(await run('teams-script bin/teams.sh')).toMatch(/^Usage/) // relative
+  expect(await run('teams-script ~/bin/other.sh')).toBe("There's no file at /home/me/bin/other.sh.")
+  expect(await run('teams-script /home/me/my scripts/t.sh')).toBe("There's no file at /home/me/my scripts/t.sh.") // spaces kept
+  expect((h.store.get('config') as any).teamsScript).toBeUndefined()
+  expect(await run('teams-script ~/bin/teams.sh')).toMatch(/now runs ~\/bin\/teams.sh/)
+  expect((h.store.get('config') as any).teamsScript).toBe('~/bin/teams.sh')
+  expect(await run('teams-script')).toMatch(/runs ~\/bin\/teams.sh/)
+  expect(await run('teams-script off')).toMatch(/plain text again/)
+  expect((h.store.get('config') as any).teamsScript).toBe('')
+})
+
 const draftNode = () => ({ ...prNode([]), isDraft: true, mergeStateStatus: 'DRAFT' })
 
 test('a draft PR gets Mark ready for review, which runs gh pr ready and refreshes', async ($, on) => {
@@ -1015,6 +1084,28 @@ test('a session in another clone of a different repository leaves the PR alone',
   h.setNodes([withComments(FIRST, { id: 'c2', login: 'dan', at: '2026-10-05T03:00:00Z' })])
   await refresh(h)
   expect(h.submits).toEqual([])
+})
+
+test('/prs autofix-command runs another command with the PR link, and default goes back', async ($, on) => {
+  const h = harness(on, { branch: 'feat' })
+  h.setNodes([withComments(FIRST)])
+  await start($, h.clock)
+  const run = async (args: string) => (await $.command.run({ command: 'prs', args } as any)).text
+  expect(await run('autofix-command')).toMatch(/runs \/pr-radar:autofix/)
+  expect(await run('autofix-command bad!name')).toMatch(/^Usage/)
+  expect(await run('autofix-command my-skill extra')).toMatch(/^Usage/)
+  expect(await run('autofix-command /my-tools:fix-comments')).toBe("Autofix now runs /my-tools:fix-comments with the PR's link.")
+  expect((h.store.get('config') as any).autofixCommand).toBe('my-tools:fix-comments')
+
+  h.setNodes([withComments(FIRST, DAN)])
+  await refresh(h)
+  expect(h.submits).toEqual(['/my-tools:fix-comments https://github.com/Org/Repo/pull/7'])
+  expect(h.toasts.some((t) => /running \/my-tools:fix-comments in this session/.test(t))).toBe(true)
+
+  expect(await run('autofix-command default')).toBe("Autofix now runs /pr-radar:autofix with the PR's link.")
+  expect((h.store.get('config') as any).autofixCommand).toBe('')
+  await run('autofix off')
+  expect(await run('autofix-command my-skill')).toBe("Autofix now runs /my-skill with the PR's link. It's off: `/prs autofix on` turns it on.")
 })
 
 test('/prs autofix off stops it', async ($, on) => {
