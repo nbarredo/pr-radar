@@ -56,7 +56,8 @@ let fmtFor = null // the setting fmt was compiled from
 let data = null // { login, fetchedAt, fetchedAtMs, prs }
 let error = null
 let fetching = false
-let refetch = false // a forced refresh asked for mid-fetch; runs once it ends
+let polling = null // the running poll, so a second one waits for it instead of fetching too
+let again = null // { force, maxAgeMs }: a poll asked for while one ran; runs once it ends
 let ghPath = null
 let accountToken = null // for /prs debug: 'found', or why gh had no token for the shown account
 let platform = null
@@ -76,6 +77,7 @@ let readingSessions = false
 let lineageTried = false // this session has read the session records at least once
 let lineageSeen = null // the stored sub-session tree as this session last saw it, as JSON
 const STALE_ON_OPEN_MS = 60_000 // opening the pane refreshes data older than this
+const TEXT_WAIT_MS = 30_000 // how long /prs as text waits for another session's fetch
 let lineagePending = null // PRs a read asked for while one was running
 const SESSION_INDEX = 'sessionIndex.v4' // bump when sessionRecord's shape changes
 const LINEAGE = 'lineage.v4' // bump when lineage()'s shape changes
@@ -290,12 +292,38 @@ async function saveConfig($, patch) {
 // lease, fetch, work out what changed, notify, and share the result.
 // maxAgeMs: how old the shared cache may be before this poll fetches; the
 // refresh interval when not given.
-async function poll($, force, maxAgeMs) {
-  if (fetching) {
-    // the running fetch may have been asked before the change being refreshed for
-    if (force) refetch = true
-    return
+// One poll at a time per session: one asked for while another runs waits for it,
+// then runs after it when it asked for more (forced, or newer data), since the
+// running one may have read GitHub before the change being refreshed for.
+function poll($, force, maxAgeMs) {
+  if (polling) {
+    if (force) again = { force: true }
+    else if (maxAgeMs != null && !again?.force) again = { force: false, maxAgeMs: Math.min(again?.maxAgeMs ?? Infinity, maxAgeMs) }
+    return polling
   }
+  polling = (async () => {
+    try {
+      let ask = { force, maxAgeMs }
+      while (ask) {
+        again = null
+        try {
+          await pollOnce($, ask.force, ask.maxAgeMs)
+        } catch (e) {
+          // the store or session failed before the fetch: say so, and still run what's queued
+          error = e?.message || String(e)
+          redraw($)
+        }
+        ask = again
+      }
+    } finally {
+      polling = null
+      again = null
+    }
+  })()
+  return polling
+}
+
+async function pollOnce($, force, maxAgeMs) {
   const now = await $.clock.now()
   await loadConfig($) // settings changed in another session apply here too
   // the tree before the cache: a session stores its cache first, so a tree read
@@ -359,10 +387,6 @@ async function poll($, force, maxAgeMs) {
     fetching = false
     await releaseLease($)
     redraw($)
-    if (refetch) {
-      refetch = false
-      $.clock.after(0, () => poll($, true))
-    }
   }
 }
 
@@ -820,6 +844,7 @@ async function runCommand($, args, presentation) {
         await suggestFullscreen($, presentation?.isFullscreen)
         return {}
       }
+      await refreshForText($)
       return { text: (await prsReport($)) + `\n\n_The PR Radar pane isn't available here (${placed.reason || 'this app does not draw mod panes yet'}), so here it is as text._` }
     }
     case 'debug': {
@@ -934,6 +959,38 @@ async function openPane($) {
 // draft, say), so the pane shows it as it is now.
 async function refreshOnOpen($) {
   $.clock.after(0, () => poll($, false, STALE_ON_OPEN_MS))
+}
+
+// /prs as text can't update later as the pane does, so it waits for fresh data
+// first, TEXT_WAIT_MS at most: it fetches when the data is over a minute old, or
+// waits for the session that's fetching and shows what that one finds.
+async function refreshForText($) {
+  const until = (await $.clock.now()) + TEXT_WAIT_MS
+  await Promise.race([waitForFresh($, until), $.clock.sleep(TEXT_WAIT_MS)])
+}
+
+async function waitForFresh($, until) {
+  await poll($, false, STALE_ON_OPEN_MS)
+  let waited = false
+  for (;;) {
+    const now = await $.clock.now()
+    if (data && now - data.fetchedAtMs < STALE_ON_OPEN_MS) return
+    if (polling) {
+      await polling // a fetch of this session's started meanwhile
+      continue
+    }
+    const lease = await $.store.get('lease')
+    if (!lease || lease.until <= now || lease.session === (await $.session.id())) {
+      // nobody else is fetching: take what another session stored, or fetch here
+      // when that one's fetch failed; after a fetch of our own, show what it found
+      const stored = await $.store.get('cache')
+      if (waited || (stored && stored.fetchedAtMs > (data?.fetchedAtMs ?? 0))) await poll($, false, STALE_ON_OPEN_MS)
+      return
+    }
+    if (now >= until) return
+    waited = true
+    await $.clock.sleep(1000)
+  }
 }
 
 async function suggestFullscreen($, isFullscreen) {
@@ -1123,7 +1180,7 @@ export function register(on) {
 
 // The PR list as markdown, fetching first when nothing is cached yet.
 async function prsReport($) {
-  if (!data) await poll($, true)
+  if (!data) await (polling ?? poll($, true)) // the fetch already running is enough
   return prsAsMarkdown(data, error, await $.clock.now())
 }
 

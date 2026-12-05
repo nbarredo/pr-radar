@@ -54,14 +54,21 @@ function harness(on: any, opts: { teamsScript?: 'rich' | 'no-clipboard' | 'fails
   const ghCalls: string[][] = []
   const envs = new Map<string, Record<string, string> | undefined>() // gh subcommand -> env it last ran with
   let accountTokenMissing = !!opts.noAccountToken
-  const gates = new Map<string, Promise<void>>() // gh calls held until released
+  let failKey: string | null = null // the next read of this store key fails
+  let graphqlFails = false
+  const gates = new Map<string, Promise<void>>() // gh calls, and reads of the lease, held until released
   const opens: unknown[] = []
   const redraws = { count: 0 }
   let restUpdatedAt: string | null = null // what the REST check answers, when it differs from the nodes
   let nodes: unknown[] = [prNode([{ id: 'c1', login: 'bob', body: 'first', at: '2026-10-05T01:00:00Z' }])]
   const clock = mock.clock(on, { now: Date.parse('2026-10-05T12:00:00Z') })
 
-  on('store.get', ($: any, e: any) => ({ value: store.get(e.key) }))
+  on('store.get', async ($: any, e: any) => {
+    const value = store.get(e.key) // what the store held when asked, even if it answers late
+    if (e.key === 'lease') await gates.get('lease')
+    if (e.key === failKey) { failKey = null; throw new Error('store unavailable') }
+    return { value }
+  })
   on('store.set', ($: any, e: any) => {
     // with otherSessionClaims, another session writes its claim on a batch right after this one
     const claim = e.key === 'autofix:Org/Repo#7' && opts.otherSessionClaims
@@ -132,6 +139,7 @@ function harness(on: any, opts: { teamsScript?: 'rich' | 'no-clipboard' | 'fails
     if (argv.includes('graphql')) {
       const answer = nodes // what GitHub said when asked, even if it answers late
       await gates.get('graphql')
+      if (graphqlFails) return { value: { exitCode: 1, stdout: '', stderr: 'HTTP 502: Bad Gateway' } }
       return { value: { exitCode: 0, stdout: JSON.stringify({ data: { search: { nodes: answer } } }), stderr: '' } }
     }
     if (argv[1] === 'pr' && argv[2] === 'merge') return { value: { exitCode: 0, stdout: 'merged', stderr: '' } }
@@ -150,7 +158,7 @@ function harness(on: any, opts: { teamsScript?: 'rich' | 'no-clipboard' | 'fails
     return { value: { exitCode: 1, stdout: '', stderr: 'unexpected gh call' } }
   })
 
-  const hold = (kind: 'graphql' | 'ready') => {
+  const hold = (kind: 'graphql' | 'ready' | 'lease') => {
     let release = () => {}
     gates.set(kind, new Promise<void>((r) => { release = () => { gates.delete(kind); r() } }))
     return () => release()
@@ -158,6 +166,7 @@ function harness(on: any, opts: { teamsScript?: 'rich' | 'no-clipboard' | 'fails
   const setAccountToken = (has: boolean) => { accountTokenMissing = !has }
   const setSession = (j: SessionFile) => { const prev = sessions.get(`${j.sessionId}.json`); sessions.set(`${j.sessionId}.json`, { json: j, m: (prev?.m || 0) + 1 }) }
   return { store, toasts, copies, scriptCalls, launches, ghCalls, envs, setAccountToken, opens, redraws, clock, hold, submits, reads, setSession,
+    failStoreRead: (key: string) => { failKey = key }, setGraphqlFails: (fails: boolean) => { graphqlFails = fails },
     setBranch: (b: string) => { branch = b }, setNodes: (n: unknown[]) => { nodes = n }, setRestUpdatedAt: (at: string) => { restUpdatedAt = at } }
 }
 
@@ -764,9 +773,11 @@ test('Mark ready during a refresh that started before it still ends on the ready
   const refreshing = ui.press({ key: 'refresh' }) // asks GitHub while the PR is still a draft
   await tick()
   h.setNodes([prNode([])]) // GitHub's answer from here on
-  await ui.press({ key: 'ready-Org/Repo#7' })
+  const readying = ui.press({ key: 'ready-Org/Repo#7' }) // its refresh waits for the running one
+  await tick()
   release()
   await refreshing
+  await readying
   await h.clock.settle()
   expect(await ui.find({ key: 'ready-Org/Repo#7' })).toBeUndefined()
   expect(await ui.find({ key: 'merge-Org/Repo#7' })).toBeDefined()
@@ -1421,6 +1432,139 @@ test('opening the pane refreshes data older than a minute', async ($, on) => {
   await h.clock.settle()
   const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
   expect(await ui.find({ key: 'ready-Org/Repo#7' })).toBeUndefined()
+  await ui.unmount()
+})
+
+const graphqlCount = (h: { ghCalls: string[][] }) => h.ghCalls.filter((c) => c.includes('graphql')).length
+
+test('/prs as text fetches first when its data is over a minute old', async ($, on) => {
+  const h = harness(on, { placed: false })
+  h.setNodes([{ ...prNode([]), isDraft: true, mergeStateStatus: 'DRAFT' }])
+  await start($, h.clock)
+  h.setNodes([prNode([])]) // marked ready for review elsewhere
+  await h.clock.advance(90_000)
+  await h.clock.settle()
+  const reply = await $.command.run({ command: 'prs', args: '' } as any)
+  expect(reply.text).toMatch(/ready to merge/)
+  expect(reply.text).not.toMatch(/draft/)
+})
+
+test('/prs as text waits for the session that is fetching and shows what it found', async ($, on) => {
+  const h = harness(on, { placed: false })
+  await start($, h.clock)
+  await h.clock.advance(90_000)
+  await h.clock.settle()
+  h.store.set('lease', { session: 'session-2', until: Date.parse('2026-10-06T00:00:00Z') })
+  const before = graphqlCount(h)
+  const replying = $.command.run({ command: 'prs', args: '' } as any)
+  await h.clock.settle()
+  // the other session stores what it found and hands the lease back
+  const cache = h.store.get('cache') as any
+  h.store.set('cache', { ...cache, fetchedAtMs: Date.parse('2026-10-05T12:01:31Z'), prs: cache.prs.map((p: any) => ({ ...p, title: 'Renamed elsewhere' })) })
+  h.store.delete('lease')
+  await h.clock.advance(1000)
+  const reply = await replying
+  expect(reply.text).toMatch(/Renamed elsewhere/)
+  expect(graphqlCount(h)).toBe(before)
+})
+
+test('/prs as text stops waiting for another session after 30 seconds', async ($, on) => {
+  const h = harness(on, { placed: false })
+  await start($, h.clock)
+  await h.clock.advance(90_000)
+  await h.clock.settle()
+  h.store.set('lease', { session: 'session-2', until: Date.parse('2026-10-06T00:00:00Z') })
+  const before = graphqlCount(h)
+  let settled = false
+  const replying = $.command.run({ command: 'prs', args: '' } as any).then((r: any) => { settled = true; return r })
+  for (let i = 0; i < 29; i++) await h.clock.advance(1000)
+  expect(settled).toBe(false)
+  for (let i = 0; i < 2; i++) await h.clock.advance(1000)
+  const reply = await replying
+  expect(settled).toBe(true)
+  expect(reply.text).toMatch(/\[Repo#7\]/)
+  expect(graphqlCount(h)).toBe(before)
+})
+
+test('/prs as text takes what another session stored, even when it hands the lease back mid-check', async ($, on) => {
+  const h = harness(on, { placed: false })
+  await start($, h.clock)
+  await h.clock.advance(90_000)
+  await h.clock.settle()
+  h.store.set('lease', { session: 'session-2', until: Date.parse('2026-10-06T00:00:00Z') })
+  const before = graphqlCount(h)
+  const releaseLease = h.hold('lease')
+  const replying = $.command.run({ command: 'prs', args: '' } as any)
+  for (let i = 0; i < 5; i++) await tick() // this session read the lease: session-2's
+  const cache = h.store.get('cache') as any
+  h.store.set('cache', { ...cache, fetchedAtMs: Date.parse('2026-10-05T12:01:30Z'), prs: cache.prs.map((p: any) => ({ ...p, title: 'Renamed elsewhere' })) })
+  h.store.delete('lease')
+  releaseLease()
+  const reply = await replying
+  expect(reply.text).toMatch(/Renamed elsewhere/)
+  expect(graphqlCount(h)).toBe(before)
+})
+
+test('/prs as text answers at once with the error when its own fetch fails', async ($, on) => {
+  const h = harness(on, { placed: false })
+  await start($, h.clock)
+  await h.clock.advance(90_000)
+  await h.clock.settle()
+  h.setGraphqlFails(true)
+  const before = graphqlCount(h)
+  const reply = await $.command.run({ command: 'prs', args: '' } as any)
+  expect(reply.text).toMatch(/\[Repo#7\]/)
+  expect(graphqlCount(h)).toBe(before + 1)
+})
+
+test('the prs tool asked during the first fetch waits for it and fetches no more', async ($, on) => {
+  const h = harness(on)
+  const release = h.hold('graphql')
+  await $.session.start({ surface: 'terminal', isInteractive: true, cwd: '/work' })
+  const settling = h.clock.settle() // the first fetch starts, and waits on GitHub
+  for (let i = 0; i < 10; i++) await tick()
+  expect(graphqlCount(h)).toBe(1)
+  const out = $.tool.call({ tool: 'mcp__pr-radar__prs' } as any)
+  for (let i = 0; i < 5; i++) await tick()
+  release()
+  expect((await out).result).toMatch(/\[Repo#7\]/)
+  await settling
+  await h.clock.settle()
+  expect(graphqlCount(h)).toBe(1)
+})
+
+test('a refresh queued behind a poll that fails before fetching still runs', async ($, on) => {
+  const h = harness(on)
+  await start($, h.clock)
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  const before = graphqlCount(h)
+  const releaseLease = h.hold('lease')
+  h.failStoreRead('lease')
+  const both = Promise.all([ui.press({ key: 'refresh' }), ui.press({ key: 'refresh' })])
+  for (let i = 0; i < 5; i++) await tick()
+  releaseLease()
+  await both
+  await h.clock.settle()
+  expect(graphqlCount(h)).toBe(before + 1)
+  await ui.unmount()
+})
+
+test('a refresh asked for while another is starting waits for it instead of fetching alongside', async ($, on) => {
+  const h = harness(on)
+  await start($, h.clock)
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  const before = graphqlCount(h)
+  const release = h.hold('graphql')
+  const releaseLease = h.hold('lease') // both presses land while the first is still reading the lease
+  const both = Promise.all([ui.press({ key: 'refresh' }), ui.press({ key: 'refresh' })])
+  for (let i = 0; i < 5; i++) await tick()
+  releaseLease()
+  for (let i = 0; i < 5; i++) await tick()
+  expect(graphqlCount(h)).toBe(before + 1)
+  release()
+  await both
+  await h.clock.settle()
+  expect(graphqlCount(h)).toBe(before + 2) // the second still runs, after the first
   await ui.unmount()
 })
 

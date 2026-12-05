@@ -235,7 +235,7 @@ Claude can read the same report through the mod's `prs` tool, so asking "how are
 
 **In the terminal**, the pane docks on the right only in Claude Code's fullscreen layout: run `/tui fullscreen` once (it's saved; `/tui default` switches back). In the classic layout it opens above the prompt, and PR Radar suggests the switch once per session. To focus the line above the prompt from the keyboard, press Ctrl+X then Tab, then Enter on **Open**.
 
-The line above the prompt appears in every Code session; click **Open** on it, or type `/prs`, to open the pane. In an app build too old to draw mod panes, `/prs` answers in the conversation with the same information as text, so update the app.
+The line above the prompt appears in every Code session; click **Open** on it, or type `/prs`, to open the pane. In an app build too old to draw mod panes, `/prs` answers in the conversation with the same information as text, so update the app. Before answering, it fetches if its data is over a minute old, or waits up to 30 seconds for another session that's already fetching.
 
 In the pane, press **r** to refresh, click a PR's name or a failing check to open it on GitHub, click a comment's header to jump straight to that comment, and **Expand** to read it in full. Relative links inside GitHub comments are rewritten to full GitHub URLs so they open from the pane.
 
@@ -255,7 +255,7 @@ claude plugin update pr-radar@pr-radar
 ## How it works
 
 - `hooks/register.js` is the mod. It draws the line above the prompt (`AbovePrompt`) and the `/prs` pane (`Pane`), registers `/prs`, and runs a one-minute timer.
-- On each tick a session uses the cache in the mod's shared store if it's younger than 5 minutes (1 minute when you open the pane). Otherwise it takes a short lease in the store, fetches with `gh api graphql`, works out what's new since the last fetch, notifies, and saves the result for every other session. Between fetches, a session on one of your PRs' branches asks GitHub for that PR's `updated_at` and fetches at once when it's newer than the cache, so autofix starts within about a minute.
+- On each tick a session uses the cache in the mod's shared store if it's younger than 5 minutes (1 minute when you open the pane). Otherwise it takes a short lease in the store, fetches with `gh api graphql`, works out what's new since the last fetch, notifies, and saves the result for every other session. A session runs one fetch at a time: a refresh asked for while one runs waits for it, and a forced one (Refresh, after a merge or Mark ready) fetches again once it ends. Between fetches, a session on one of your PRs' branches asks GitHub for that PR's `updated_at` and fetches at once when it's newer than the cache, so autofix starts within about a minute.
 - After each fetch, the session reads the desktop app's session records (only those that changed) to work out sub-sessions, openers and parked PRs, and shares the result through the store. A session that finds one built with another ticket format, or by an older PR Radar in another session, reads the records itself.
 - `hooks/github.js` holds the pure parts: the GraphQL query, turning a PR into what's drawn, merge eligibility, comment markdown cleanup, and change detection.
 - Merging runs `gh pr merge <n> --repo <repo> --squash|--merge|--rebase --match-head-commit <sha>`, so a push after the pane loaded makes GitHub refuse the merge.
