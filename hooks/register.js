@@ -74,6 +74,8 @@ let family = null // { ancestors: { prKey: [parent ticket, …] }, titles: { tic
 let familyNote = null // for /prs debug: what reading the session records came to
 let readingSessions = false
 let lineageTried = false // this session has read the session records at least once
+let lineageSeen = null // the stored sub-session tree as this session last saw it, as JSON
+const STALE_ON_OPEN_MS = 60_000 // opening the pane refreshes data older than this
 let lineagePending = null // PRs a read asked for while one was running
 const SESSION_INDEX = 'sessionIndex.v4' // bump when sessionRecord's shape changes
 const LINEAGE = 'lineage.v4' // bump when lineage()'s shape changes
@@ -286,7 +288,9 @@ async function saveConfig($, patch) {
 
 // Use another session's fresh cache when there is one; otherwise take the
 // lease, fetch, work out what changed, notify, and share the result.
-async function poll($, force) {
+// maxAgeMs: how old the shared cache may be before this poll fetches; the
+// refresh interval when not given.
+async function poll($, force, maxAgeMs) {
   if (fetching) {
     // the running fetch may have been asked before the change being refreshed for
     if (force) refetch = true
@@ -294,15 +298,25 @@ async function poll($, force) {
   }
   const now = await $.clock.now()
   await loadConfig($) // settings changed in another session apply here too
+  // the tree before the cache: a session stores its cache first, so a tree read
+  // here comes with a cache at least as new
+  const fam = await $.store.get(LINEAGE)
   const stored = await $.store.get('cache')
   const cache = stored && (stored.scope || '') === scopeKey(cfg) ? stored : null
-  const fresh = cache && now - cache.fetchedAtMs < cfg.intervalMinutes * 60_000
+  const fresh = cache && now - cache.fetchedAtMs < (maxAgeMs ?? cfg.intervalMinutes * 60_000)
   // the lineage first, so parked PRs don't show for a drawing before it
-  const fam = await $.store.get(LINEAGE)
-  // one built with another ticket format is left out: this session's next read replaces it
-  if (fam && typeof fam === 'object' && fam.format === (fmtFor || '') && JSON.stringify(fam) !== JSON.stringify(family)) {
-    family = fam
-    redraw($)
+  const famJson = JSON.stringify(fam ?? null)
+  const famIsNew = famJson !== lineageSeen
+  lineageSeen = famJson
+  if (fam && typeof fam === 'object' && fam.format === (fmtFor || '')) {
+    if (famJson !== JSON.stringify(family)) {
+      family = fam
+      redraw($)
+    }
+  } else if (fam && famIsNew && data && lineageTried) {
+    // built with another ticket format, or by an older PR Radar in another
+    // session: read the session records here rather than keep a stale tree
+    $.clock.after(0, () => loadLineage($, data.prs))
   }
   if (cache && (!data || cache.fetchedAtMs > data.fetchedAtMs)) {
     data = cache
@@ -449,6 +463,7 @@ async function loadLineage($, prs) {
     redraw($)
   } catch (e) {
     familyNote = e?.message || String(e)
+    lineageSeen = null // a tree another session stored is rebuilt again at the next poll
   } finally {
     readingSessions = false
     if (lineagePending) {
@@ -801,7 +816,7 @@ async function runCommand($, args, presentation) {
         : { isPlaced: false, reason: 'this app has no surface that draws mod panes' }
       await recordDiag($, 'diag.open', { placed })
       if (placed?.isPlaced !== false) {
-        $.clock.after(0, () => poll($, false))
+        await refreshOnOpen($)
         await suggestFullscreen($, presentation?.isFullscreen)
         return {}
       }
@@ -910,7 +925,15 @@ async function runCommand($, args, presentation) {
 
 async function openPane($) {
   await $.ui.open({ id: PANE, title: 'PR Radar', focus: true, closeOnEscape: true })
+  await refreshOnOpen($)
   await suggestFullscreen($, bandFullscreen)
+}
+
+// Opening the pane fetches when the shared data is older than a minute and no
+// other session is fetching: a PR may have changed elsewhere since (out of
+// draft, say), so the pane shows it as it is now.
+async function refreshOnOpen($) {
+  $.clock.after(0, () => poll($, false, STALE_ON_OPEN_MS))
 }
 
 async function suggestFullscreen($, isFullscreen) {

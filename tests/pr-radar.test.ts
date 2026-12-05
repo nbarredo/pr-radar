@@ -1371,6 +1371,59 @@ test('a session record is read again only once it changes, and a new sub-session
   await ui.unmount()
 })
 
+test('a sub-session tree another version stored is rebuilt here, so Focus keeps up', async ($, on) => {
+  const h = harness(on, { sessions: FAMILY().slice(0, 2) })
+  h.setNodes(FAMILY_PRS().slice(0, 2))
+  await start($, h.clock)
+  // an older PR Radar in another session stores its tree, without a format, and
+  // holds the fetch: this session has no fetch of its own to rebuild after
+  h.store.set('lease', { session: 'session-2', until: Date.parse('2026-10-06T00:00:00Z') })
+  h.store.set('lineage.v4', { ancestors: {}, titles: {}, sessions: {}, parked: [], openers: {} })
+  h.setSession(FAMILY()[2]) // the session that opened #8 shows up
+  await h.clock.advance(60_000)
+  await h.clock.settle()
+  expect((h.store.get('lineage.v4') as any).format).toBe('ado')
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  expect(await ui.find({ key: 'focus-Org/Repo#8' })).toBeDefined()
+  await ui.unmount()
+  // its own tree, once stored, isn't rebuilt again
+  const reads = h.reads.length
+  await h.clock.advance(120_000)
+  await h.clock.settle()
+  expect(h.reads.length).toBe(reads)
+})
+
+for (const [when, setup] of [
+  ['data is under a minute old', async (h: any) => { await h.clock.advance(30_000) }],
+  ['another session just fetched', async (h: any) => { await h.clock.advance(90_000); h.store.set('cache', { ...(h.store.get('cache') as any), fetchedAtMs: Date.parse('2026-10-05T12:01:30Z') }) }],
+  ['another session is fetching', async (h: any) => { await h.clock.advance(90_000); h.store.set('lease', { session: 'session-2', until: Date.parse('2026-10-06T00:00:00Z') }) }],
+] as const) {
+  test(`opening the pane doesn't fetch when ${when}`, async ($, on) => {
+    const h = harness(on)
+    await start($, h.clock)
+    await setup(h)
+    await h.clock.settle()
+    const before = h.ghCalls.filter((c) => c.includes('graphql')).length
+    await $.command.run({ command: 'prs', args: '' } as any)
+    await h.clock.settle()
+    expect(h.ghCalls.filter((c) => c.includes('graphql')).length).toBe(before)
+  })
+}
+
+test('opening the pane refreshes data older than a minute', async ($, on) => {
+  const h = harness(on)
+  h.setNodes([{ ...prNode([]), isDraft: true, mergeStateStatus: 'DRAFT' }])
+  await start($, h.clock)
+  h.setNodes([prNode([])]) // marked ready for review elsewhere
+  await h.clock.advance(90_000)
+  await h.clock.settle()
+  await $.command.run({ command: 'prs', args: '' } as any)
+  await h.clock.settle()
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  expect(await ui.find({ key: 'ready-Org/Repo#7' })).toBeUndefined()
+  await ui.unmount()
+})
+
 test('setting the ticket format rebuilds the sub-session tree', async ($, on) => {
   const h = harness(on, { sessions: FAMILY() })
   h.store.set('config', { osNotifications: false })

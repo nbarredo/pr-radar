@@ -9,7 +9,7 @@
       "name": "pr-radar",
       "source": "./",
       "description": "Claude Code mod: your open GitHub PRs above the prompt and in a /prs pane, with merge and comment notifications.",
-      "version": "2.1.27",
+      "version": "2.1.28",
       "category": "productivity",
       "tags": [
         "github",

@@ -1,14 +1,35 @@
 # PR Radar
 
-A [Claude Code mod](https://code.claude.com/docs/en/plugins/mods/overview) that keeps your open GitHub pull requests in view while you work, in the Claude desktop app's Code tab and in the terminal:
-
-- **A line above the prompt in every session:** each open PR you authored with a colored status (🔴 needs action, 🟡 waiting, 🟢 ready to merge) and an **Open** button.
-- **A `/prs` pane on the right** with a card per PR, grouped under **Needs action**, **Waiting** and **Ready to merge**. Cards fold to three lines and open with **▸**; the ones that need action start open. An open card has colored status chips for checks, reviews, merge state and unresolved threads, failing checks linked, and the latest comments as one-line previews. **Expand** shows a comment in full, and its header links straight to that comment on GitHub.
-- **Small animations:** a spinner while refreshing or merging, a pulsing **NEW** badge on comments that arrived since the last refresh (it fades after a minute), cards whose border takes their status color on hover, and a ✓ Merged flourish. In the desktop app the badge and spinners hold still, because redrawing the pane every frame there makes clicks miss.
-- **A merge button** on PRs that are ready. It uses your usual merge method for the repo, asks you to confirm, and only merges the exact commit you saw.
-- **Notifications** when someone comments, requests changes or approves: a toast in Claude Code and a desktop notification.
+A [Claude Code mod](https://code.claude.com/docs/en/plugins/mods/overview) that keeps your open GitHub pull requests in view while you work, in the Claude desktop app's Code tab and in the terminal.
 
 It refreshes every 5 minutes through your local `gh` login, so there are no tokens to manage. With several sessions open, only one of them calls GitHub each interval, and each update notifies you once.
+
+## Features
+
+**Seeing your PRs**
+- **A line above the prompt in every session:** each open PR you authored, worst first, with a colored status (🔴 needs action, 🟡 waiting, 🟢 ready to merge) and an **Open** button. [More](docs/USAGE.md#the-line-above-the-prompt)
+- **A `/prs` pane on the right** with a card per PR, grouped under **Needs action**, **Waiting** and **Ready to merge**. Cards fold to three lines and open with **▸**; the ones that need action start open. Opening the pane fetches again when its data is more than a minute old. [More](docs/USAGE.md#the-pane)
+- **Everything about a PR on its card:** headline, title, tickets, size, comment count, last update, status chips for checks, reviews, merge state and unresolved threads, and each failing check linked to its run. [More](docs/USAGE.md#reading-a-pr-card)
+- **The latest comments** as one-line previews. **Expand** shows one in full, formatted as on GitHub, and its header links straight to that comment. [More](docs/USAGE.md#comments)
+- **Only open PRs:** a PR GitHub's search still lists after it closed or merged is left out.
+- **Ask Claude:** the mod's `prs` tool lets you ask "how are my PRs?" in any session. [More](docs/USAGE.md#asking-claude)
+
+**Acting on them**
+- **A merge button** on PRs that are ready. It uses your usual merge method for the repo, asks you to confirm, and only merges the exact commit you saw. [More](docs/USAGE.md#merging)
+- **Mark ready for review** takes a draft PR out of draft. [More](docs/USAGE.md#reading-a-pr-card)
+- **Autofix:** when people or Copilot leave new review comments on a PR whose branch a Code session has checked out, PR Radar runs `/pr-radar:autofix` there (or a command of your own). It applies clear fixes and declines wrong Copilot suggestions on its own, and asks you about the rest. [More](docs/USAGE.md#fixing-review-comments-in-the-session)
+- **Copy for Teams** copies a review request for the PR, with its ticket, ready to paste in Teams. It can run your own script for rich text. [More](docs/USAGE.md#sharing-a-pr-in-teams)
+- **Focus** switches the desktop app to the session that opened the PR. [More](docs/USAGE.md#reading-a-pr-card)
+
+**Keeping it focused**
+- **This session's PRs:** a session that opened PRs shows only those and its sub-sessions' PRs, with **Show all** for the rest. [More](docs/USAGE.md#filtering-and-hiding-prs)
+- **Tickets:** set your ticket format once (Azure DevOps, Jira or Linear, GitHub issues, or a regex) and filter the pane by ticket. A sub-session's PRs sit under its parent session's ticket, and tickets can link to your tracker. [More](docs/USAGE.md#filtering-and-hiding-prs)
+- **Hide** takes a PR out of the pane, the line and notifications. PRs from sessions you filed under **Postponed** or **Old** in the desktop app's sidebar leave the pane and the line too (their notifications still arrive). [More](docs/USAGE.md#filtering-and-hiding-prs)
+- **Only some organizations:** `/prs org <org>` limits the list to the GitHub organizations you name. [More](docs/USAGE.md#settings)
+
+**Staying informed**
+- **Notifications** when someone comments, requests changes or approves: a toast in Claude Code and a desktop notification. A pulsing **NEW** badge marks new comments in the pane. Your own comments, bots (unless you turn them on) and accounts you hide never notify. [More](docs/USAGE.md#notifications)
+- **Small animations:** a spinner while refreshing or merging, the **NEW** badge fading after a minute, cards whose border takes their status color on hover, and a ✓ Merged flourish. In the desktop app the badge and spinners hold still, because redrawing the pane every frame there makes clicks miss.
 
 <table>
 <tr>
@@ -234,7 +255,8 @@ claude plugin update pr-radar@pr-radar
 ## How it works
 
 - `hooks/register.js` is the mod. It draws the line above the prompt (`AbovePrompt`) and the `/prs` pane (`Pane`), registers `/prs`, and runs a one-minute timer.
-- On each tick a session uses the cache in the mod's shared store if it's younger than 5 minutes. Otherwise it takes a short lease in the store, fetches with `gh api graphql`, works out what's new since the last fetch, notifies, and saves the result for every other session. Between fetches, a session on one of your PRs' branches asks GitHub for that PR's `updated_at` and fetches at once when it's newer than the cache, so autofix starts within about a minute.
+- On each tick a session uses the cache in the mod's shared store if it's younger than 5 minutes (1 minute when you open the pane). Otherwise it takes a short lease in the store, fetches with `gh api graphql`, works out what's new since the last fetch, notifies, and saves the result for every other session. Between fetches, a session on one of your PRs' branches asks GitHub for that PR's `updated_at` and fetches at once when it's newer than the cache, so autofix starts within about a minute.
+- After each fetch, the session reads the desktop app's session records (only those that changed) to work out sub-sessions, openers and parked PRs, and shares the result through the store. A session that finds one built with another ticket format, or by an older PR Radar in another session, reads the records itself.
 - `hooks/github.js` holds the pure parts: the GraphQL query, turning a PR into what's drawn, merge eligibility, comment markdown cleanup, and change detection.
 - Merging runs `gh pr merge <n> --repo <repo> --squash|--merge|--rebase --match-head-commit <sha>`, so a push after the pane loaded makes GitHub refuse the merge.
 - Desktop notifications use `notify-send` (Linux), `osascript` (macOS) or a PowerShell toast (Windows). If none is available, the in-app toast still shows.

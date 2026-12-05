@@ -8,6 +8,9 @@ The screenshots use made-up demo PRs. PR Radar looks the same in the desktop app
 - [The line above the prompt](#the-line-above-the-prompt)
 - [The pane](#the-pane)
 - [Reading a PR card](#reading-a-pr-card)
+- [Filtering and hiding PRs](#filtering-and-hiding-prs)
+- [Sharing a PR in Teams](#sharing-a-pr-in-teams)
+- [Fixing review comments in the session](#fixing-review-comments-in-the-session)
 - [Comments](#comments)
 - [Merging](#merging)
 - [Notifications](#notifications)
@@ -56,7 +59,7 @@ Click **Open**, or type `/prs`, to open the pane.
 
 The top of the pane has your GitHub login, when it last refreshed, and how many PRs are open. Below that are the PRs' cards, grouped under a heading per status with its count: **Needs action**, then **Waiting**, then **Ready to merge**. A status with no PRs gets no heading.
 
-- **Refresh:** press **r** in the pane (or click **Refresh**) to fetch now. Otherwise it refreshes every 5 minutes.
+- **Refresh:** press **r** in the pane (or click **Refresh**) to fetch now. Otherwise it refreshes every 5 minutes, and opening the pane fetches again when its data is more than a minute old, so a PR that changed elsewhere (out of draft, say) shows as it is now.
 - **Close:** press **Esc** or click **✕**. The line above the prompt stays.
 - **Open on GitHub:** click a PR's name, a failing check, or a comment's header.
 - **Open or fold a card:** click the **▸** at its top right to see everything about the PR, and **▾** to fold it back to three lines. Cards that need action start open, and so does every card when the list has three PRs or fewer. After that a card stays as it is, or as you set it, until the session ends; a folded card opens by itself only when its PR comes to need action.
